@@ -35,7 +35,7 @@ Run separate instances to set independent write-only and E2E rates.
 
 ## Results and failures
 
-Stderr reports startup, failures and a final count summary. There is no JSONL output.
+Stderr reports startup, failures and a final count summary.
 
 - Busy workers and transient failures delay or skip new cycles. Failed uploads are never replayed.
 - Permanent HTTP rejections or failed verification stop the run. RPC 408/429 remain transient. Errors identify the failing stage.
