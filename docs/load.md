@@ -1,9 +1,10 @@
-# Corto-1 background write load
+# Fibre gateway background write load
 
 `fibre-load` sends distinct blobs through the Rust gateway client. The client
-checks each commitment before the command counts a successful write. Receipts
-must name `corto-1`. This command does not check chain inclusion or generate read
-load; use `put_verify_get` for the initial upload, chain check and read-back.
+checks each commitment before the command counts a successful write. The selected
+gateway determines the network; the command accepts receipts from any chain.
+This command does not check chain inclusion or generate read load; use
+`put_verify_get` for the initial upload, chain check and read-back.
 
 ## Build and run
 
@@ -46,7 +47,7 @@ capped at 30 seconds. A longer `Retry-After` takes precedence. No failed upload 
 replayed. A server error other than `503`, or a transport failure after connection,
 counts as an unknown outcome: the gateway may have stored and paid for the blob.
 
-Invalid credentials, other permanent HTTP rejections, the wrong chain, and a
+Invalid credentials, other permanent HTTP rejections, and a
 failed commitment check stop admission and return exit code `1`. Invalid command
 configuration or an unreadable/invalid token file returns `2`.
 
@@ -60,8 +61,9 @@ For systemd, use `Restart=no` and `TimeoutStopSec=180s`.
 
 Stdout contains JSON lines: one `start`, one `put` per completed request,
 `progress` every ten seconds during admission, and one final `summary`.
-Successful `put` records include receipts for later chain checks. Error records
-contain a fixed outcome and HTTP status, without server messages or credentials.
+Successful `put` records include receipts with their returned chain IDs for later
+checks. Error records contain a fixed outcome and HTTP status, without server
+messages or credentials.
 
 `stats` counters are cumulative for the run:
 

@@ -1,4 +1,4 @@
-//! Rate-limited Corto-1 writes through the gateway client. See docs/load.md.
+//! Rate-limited writes through the gateway client. See docs/load.md.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -18,7 +18,7 @@ const YEAR: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 const USAGE: &str = "fibre-load --endpoint https://HOST:8443 --token-file PATH
   [--rate BLOBS_PER_SECOND] [--bytes BYTES] [--concurrency COUNT] [--duration SECONDS]
 Defaults: --rate 1 --bytes 1048571 --concurrency 4 --duration 1800
-Use --duration 0 for continuous load. Only corto-1 receipts are accepted.";
+Use --duration 0 for continuous load.";
 
 struct Config {
     endpoint: String,
@@ -147,7 +147,7 @@ impl Stats {
         let mut retry_after = None;
         let mut status = None;
         let outcome = match result {
-            Ok(receipt) if receipt.chain_id == "corto-1" => {
+            Ok(receipt) => {
                 self.verified += 1;
                 self.verified_bytes += bytes as u64;
                 self.verified_latency_ms_sum += latency;
@@ -157,10 +157,6 @@ impl Stats {
                     json!({"type": "put", "seq": seq, "outcome": "verified", "bytes": bytes, "latency_ms": latency, "receipt": receipt}),
                 )?;
                 return Ok((None, None));
-            }
-            Ok(_) => {
-                fatal = Some("wrong_chain");
-                "wrong_chain"
             }
             Err(HttpError::Status(error)) => {
                 status = Some(error.status);
@@ -258,7 +254,7 @@ async fn run(
     tokio::pin!(stop);
     emit(
         out,
-        json!({"type": "start", "run_id": run_id.to_string(), "endpoint": cfg.endpoint, "chain_id": "corto-1", "rate": cfg.rate, "bytes": cfg.bytes, "concurrency": cfg.concurrency, "duration_seconds": cfg.duration.as_secs()}),
+        json!({"type": "start", "run_id": run_id.to_string(), "endpoint": cfg.endpoint, "rate": cfg.rate, "bytes": cfg.bytes, "concurrency": cfg.concurrency, "duration_seconds": cfg.duration.as_secs()}),
     )?;
     let reason = loop {
         tokio::select! {
@@ -534,11 +530,17 @@ mod tests {
     async fn stops_admission_on_signal() {
         let cfg = config(&[]);
         let client = Arc::new(Client::new("http://127.0.0.1:1", "token"));
-        let (stats, fatal) = run(&cfg, client, std::future::ready(()), &mut Vec::new())
+        let mut out = Vec::new();
+        let (stats, fatal) = run(&cfg, client, std::future::ready(()), &mut out)
             .await
             .unwrap();
         assert_eq!(stats.attempted, 0);
         assert!(fatal.is_none());
+        let output = String::from_utf8(out).unwrap();
+        let start: serde_json::Value =
+            serde_json::from_str(output.lines().next().unwrap()).unwrap();
+        assert_eq!(start["endpoint"], cfg.endpoint);
+        assert!(start.get("chain_id").is_none());
     }
 
     #[tokio::test]
@@ -587,36 +589,30 @@ mod tests {
     }
 
     #[test]
-    fn only_verified_corto_receipts_count_as_success() {
+    fn verified_receipts_from_any_chain_count_as_success() {
         let mut stats = Stats::default();
-        let receipt = Receipt {
-            chain_id: "other-chain".into(),
-            tx_hash: "ab".repeat(32),
-            blob_id: "00".repeat(33),
-            promise_height: 1,
-        };
-        let (fatal, _) = stats
-            .record(
-                Ok((1, Duration::from_secs(1), Ok(receipt.clone()))),
-                1024,
-                &mut Vec::new(),
-            )
-            .unwrap();
-        assert_eq!(fatal, Some("wrong_chain"));
-        assert_eq!(stats.verified, 0);
-        let receipt = Receipt {
-            chain_id: "corto-1".into(),
-            ..receipt
-        };
-        stats
-            .record(
-                Ok((2, Duration::from_millis(50), Ok(receipt))),
-                1024,
-                &mut Vec::new(),
-            )
-            .unwrap();
-        assert_eq!(stats.verified_bytes, 1024);
-        assert_eq!(stats.verified_latency_ms_sum, 50.0);
+        for (seq, chain_id) in [(1, "test-chain-a"), (2, "test-chain-b")] {
+            let receipt = Receipt {
+                chain_id: chain_id.into(),
+                tx_hash: "ab".repeat(32),
+                blob_id: "00".repeat(33),
+                promise_height: 1,
+            };
+            let mut out = Vec::new();
+            let (fatal, _) = stats
+                .record(
+                    Ok((seq, Duration::from_millis(50), Ok(receipt))),
+                    1024,
+                    &mut out,
+                )
+                .unwrap();
+            assert!(fatal.is_none());
+            let record: serde_json::Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(record["receipt"]["chain_id"], chain_id);
+        }
+        assert_eq!(stats.verified_bytes, 2048);
+        assert_eq!(stats.verified_latency_ms_sum, 100.0);
+        assert_eq!(stats.errors, 0);
         let result = Err(HttpError::Verify(
             fibre_gateway_client::VerifyError::Mismatch,
         ));
@@ -624,6 +620,7 @@ mod tests {
             .record(Ok((3, Duration::ZERO, result)), 1024, &mut Vec::new())
             .unwrap();
         assert_eq!(fatal, Some("invalid_proof"));
-        assert_eq!(stats.verified, 1);
+        assert_eq!(stats.verified, 2);
+        assert_eq!(stats.errors, 1);
     }
 }
