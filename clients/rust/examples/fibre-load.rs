@@ -1,6 +1,8 @@
 //! Rate-limited writes and E2E checks through the gateway client. See docs/load.md.
 
 mod common;
+#[path = "load/metrics.rs"]
+mod metrics;
 
 use std::collections::BTreeMap;
 use std::io::{self, Write};
@@ -11,7 +13,7 @@ use bytes::Bytes;
 use fibre_gateway_client::{Client, HttpError, Options, Protocol, Receipt};
 use serde::Serialize;
 use serde_json::json;
-use tokio::task::{JoinError, JoinSet};
+use tokio::task::{Id, JoinError, JoinSet};
 use tokio::time::{sleep_until, Instant};
 
 const DRAIN: Duration = Duration::from_secs(170);
@@ -136,6 +138,10 @@ impl Config {
 
 #[derive(Default, Serialize)]
 struct Stats {
+    #[serde(skip)]
+    metrics: metrics::Metrics,
+    #[serde(skip)]
+    in_flight: BTreeMap<Id, Instant>,
     attempted: u64,
     attempted_bytes: u64,
     verified: u64,
@@ -157,6 +163,32 @@ fn emit(out: &mut impl Write, value: serde_json::Value) -> io::Result<()> {
 }
 
 impl Stats {
+    fn complete(
+        &mut self,
+        result: Result<(Id, Completion), JoinError>,
+        mode: Mode,
+        bytes: usize,
+        out: &mut impl Write,
+    ) -> io::Result<(Option<&'static str>, Option<Duration>)> {
+        let id = match &result {
+            Ok((id, _)) => *id,
+            Err(error) => error.id(),
+        };
+        let started = self.in_flight.remove(&id).expect("admitted cycle");
+        if result.is_err() {
+            self.metrics.record(mode, "unknown", started.elapsed(), 0);
+        }
+        self.record(result.map(|(_, completion)| completion), mode, bytes, out)
+    }
+
+    fn abandon(&mut self, mode: Mode) {
+        for (_, started) in std::mem::take(&mut self.in_flight) {
+            self.errors += 1;
+            self.unknown += 1;
+            self.metrics.record(mode, "unknown", started.elapsed(), 0);
+        }
+    }
+
     fn report(
         &self,
         out: &mut impl Write,
@@ -193,6 +225,7 @@ impl Stats {
             }
         };
         let latency = elapsed.as_secs_f64() * 1000.0;
+        let previous_unknown = self.unknown;
         let mut fatal = None;
         let mut retry_after = None;
         let mut status = None;
@@ -207,6 +240,7 @@ impl Stats {
                 self.verified_bytes += bytes as u64;
                 self.verified_latency_ms_sum += latency;
                 self.verified_latency_ms_max = self.verified_latency_ms_max.max(latency);
+                self.metrics.record(mode, "success", elapsed, bytes);
                 emit(
                     out,
                     json!({"type": mode, "seq": seq, "outcome": "verified", "bytes": bytes, "latency_ms": latency, "receipt": receipt}),
@@ -293,6 +327,16 @@ impl Stats {
             }
         };
         self.errors += 1;
+        self.metrics.record(
+            mode,
+            if self.unknown > previous_unknown {
+                "unknown"
+            } else {
+                "error"
+            },
+            elapsed,
+            0,
+        );
         // Error bodies and transport messages can contain credentials or user data.
         emit(
             out,
@@ -353,8 +397,8 @@ async fn run(
             biased;
             _ = stop() => break "signal",
             _ = sleep_until(end), if !cfg.duration.is_zero() => break "duration",
-            Some(result) = workers.join_next(), if !workers.is_empty() => {
-                let (failure, wait) = stats.record(result, cfg.mode, cfg.bytes, out)?;
+            Some(result) = workers.join_next_with_id(), if !workers.is_empty() => {
+                let (failure, wait) = stats.complete(result, cfg.mode, cfg.bytes, out)?;
                 if failure.is_some() {
                     fatal = failure;
                     break "fatal";
@@ -387,14 +431,15 @@ async fn run(
                 let client = Arc::clone(&client);
                 let rpc_client = rpc_client.clone();
                 let rpc = cfg.rpc.clone();
-                workers.spawn(async move {
-                    let start = Instant::now();
+                let start = Instant::now();
+                let task = workers.spawn(async move {
                     let result = match rpc {
                         Some(endpoint) => common::put_verify_get(&client, &rpc_client, &endpoint, data).await,
                         None => client.put(data).await.map_err(common::Error::Put),
                     };
                     (seq, start.elapsed(), result)
                 });
+                stats.in_flight.insert(task.id(), start);
             }
         }
     };
@@ -403,16 +448,15 @@ async fn run(
     while !workers.is_empty() {
         let abort_reason = tokio::select! {
             biased;
-            result = workers.join_next() => {
-                let (failure, _) = stats.record(result.unwrap(), cfg.mode, cfg.bytes, out)?;
+            result = workers.join_next_with_id() => {
+                let (failure, _) = stats.complete(result.unwrap(), cfg.mode, cfg.bytes, out)?;
                 fatal = fatal.or(failure);
                 continue;
             }
             _ = stop() => "interrupted",
             _ = sleep_until(drain_end) => "drain_timeout",
         };
-        stats.errors += workers.len() as u64;
-        stats.unknown += workers.len() as u64;
+        stats.abandon(cfg.mode);
         workers.abort_all();
         fatal = fatal.or(Some(abort_reason));
         break;
@@ -473,6 +517,13 @@ fn main() {
         eprintln!("token file must contain one non-empty bearer token");
         std::process::exit(2);
     }
+    let metrics = match metrics::init() {
+        Ok(provider) => provider,
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(2);
+        }
+    };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -480,6 +531,11 @@ fn main() {
     let result = runtime.block_on(execute(&cfg, token.to_owned()));
     // SDK verification uses blocking tasks, which cannot be aborted mid-verification.
     runtime.shutdown_timeout(Duration::from_secs(1));
+    if let Some(provider) = metrics {
+        if provider.shutdown().is_err() {
+            eprintln!("metrics export failed during shutdown");
+        }
+    }
     match result {
         Ok((_, None)) => {}
         Ok((_, Some(reason))) => {

@@ -47,4 +47,21 @@ throughput includes drain time, and latency covers successful complete cycles.
   A signal during drain aborts unfinished cycles and exits `1`.
   Unfinished cycles count as unknown outcomes; their writes may already have succeeded.
 
-For systemd, use `Restart=no` and `TimeoutStopSec=180s` (`340s` for E2E).
+## Metrics
+
+Set `OTEL_EXPORTER_OTLP_ENDPOINT=http://COLLECTOR:4318` and
+`OTEL_SERVICE_NAME=fibre-load` to enable OTLP/HTTP export. Set
+`OTEL_METRIC_EXPORT_INTERVAL=10000` for 10-second exports; the default is 60 seconds.
+Standard `OTEL_EXPORTER_OTLP_METRICS_*` settings override the common exporter settings.
+Use `http/protobuf` (default) or `http/json`. `OTEL_METRICS_EXPORTER=none` disables export.
+
+| Metric | Type | Measures |
+|---|---|---|
+| `fibre_load_operations` | Counter | Completed cycles |
+| `fibre_load_verified_bytes` | Counter, bytes | Successful payload bytes, counted once |
+| `fibre_load_operation_duration` | Histogram, seconds | Whole-cycle latency, including failed or interrupted cycles |
+
+Attributes are `operation=put|e2e` and `outcome=success|error|unknown`.
+Unknown outcomes count once. Skipped cycles do not count as operations.
+Export failures do not stop traffic; shutdown flushes pending metrics.
+JSONL output stays enabled.
