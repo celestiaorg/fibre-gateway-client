@@ -3,7 +3,6 @@
 mod common;
 
 use std::collections::BTreeMap;
-use std::future::Future;
 use std::io::{self, Write};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -274,8 +273,15 @@ impl Stats {
                 if let Some(status) = status {
                     *self.http_statuses.entry(status).or_default() += 1;
                 }
-                retry_after = Some(Duration::ZERO);
-                "chain_request_failed"
+                if status.is_some_and(|status| {
+                    (400..500).contains(&status) && !matches!(status, 408 | 429)
+                }) {
+                    fatal = Some("chain_request_rejected");
+                    "chain_request_rejected"
+                } else {
+                    retry_after = Some(Duration::ZERO);
+                    "chain_request_failed"
+                }
             }
             Err(common::Error::ChainCheck(_)) => {
                 fatal = Some("chain_check_failed");
@@ -320,7 +326,7 @@ fn advance(next: &mut Instant, period: Duration, now: Instant) -> u64 {
 async fn run(
     cfg: &Config,
     client: Arc<Client>,
-    stop: impl Future<Output = ()>,
+    mut stop: impl AsyncFnMut(),
     out: &mut impl Write,
 ) -> io::Result<(Stats, Option<&'static str>)> {
     let rpc_client = reqwest::Client::new();
@@ -338,7 +344,6 @@ async fn run(
     let mut workers = JoinSet::new();
     let mut stats = Stats::default();
     let mut fatal = None;
-    tokio::pin!(stop);
     emit(
         out,
         json!({"type": "start", "mode": cfg.mode, "rpc": cfg.rpc, "run_id": run_id.to_string(), "endpoint": cfg.endpoint, "rate": cfg.rate, "bytes": cfg.bytes, "concurrency": cfg.concurrency, "duration_seconds": cfg.duration.as_secs()}),
@@ -346,7 +351,7 @@ async fn run(
     let reason = loop {
         tokio::select! {
             biased;
-            _ = &mut stop => break "signal",
+            _ = stop() => break "signal",
             _ = sleep_until(end), if !cfg.duration.is_zero() => break "duration",
             Some(result) = workers.join_next(), if !workers.is_empty() => {
                 let (failure, wait) = stats.record(result, cfg.mode, cfg.bytes, out)?;
@@ -396,20 +401,21 @@ async fn run(
     let admission = start.elapsed().as_secs_f64();
     let drain_end = Instant::now() + cfg.mode.drain();
     while !workers.is_empty() {
-        tokio::select! {
+        let abort_reason = tokio::select! {
             biased;
             result = workers.join_next() => {
                 let (failure, _) = stats.record(result.unwrap(), cfg.mode, cfg.bytes, out)?;
                 fatal = fatal.or(failure);
+                continue;
             }
-            _ = sleep_until(drain_end) => {
-                stats.errors += workers.len() as u64;
-                stats.unknown += workers.len() as u64;
-                workers.abort_all();
-                fatal = fatal.or(Some("drain_timeout"));
-                break;
-            }
-        }
+            _ = stop() => "interrupted",
+            _ = sleep_until(drain_end) => "drain_timeout",
+        };
+        stats.errors += workers.len() as u64;
+        stats.unknown += workers.len() as u64;
+        workers.abort_all();
+        fatal = fatal.or(Some(abort_reason));
+        break;
     }
     stats.report(out, "summary", start, admission, fatal.unwrap_or(reason))?;
     Ok((stats, fatal))
@@ -417,11 +423,13 @@ async fn run(
 
 async fn execute(cfg: &Config, token: String) -> io::Result<(Stats, Option<&'static str>)> {
     #[cfg(unix)]
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    #[cfg(unix)]
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let stop = async {
+    let stop = async || {
         #[cfg(unix)]
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {},
+            _ = interrupt.recv() => {},
             _ = term.recv() => {},
         }
         #[cfg(not(unix))]
@@ -595,6 +603,139 @@ mod tests {
         assert_eq!(stats.verified_bytes, 0);
     }
 
+    #[test]
+    fn regression_rpc_rejections_stop_admission_except_transient_statuses() {
+        for status in [400, 401, 403, 404, 408, 429, 500, 503] {
+            let response = hyper::Response::builder().status(status).body("").unwrap();
+            let error = reqwest::Response::from(response)
+                .error_for_status()
+                .unwrap_err();
+            let mut stats = Stats::default();
+            let mut out = Vec::new();
+            let (fatal, retry_after) = stats
+                .record(
+                    Ok((1, Duration::ZERO, Err(common::Error::ChainRequest(error)))),
+                    Mode::E2e,
+                    1024,
+                    &mut out,
+                )
+                .unwrap();
+            let permanent = status < 500 && !matches!(status, 408 | 429);
+            assert_eq!(
+                fatal,
+                permanent.then_some("chain_request_rejected"),
+                "status {status}"
+            );
+            assert_eq!(retry_after.is_some(), !permanent, "status {status}");
+            assert_eq!((stats.errors, stats.unknown, stats.verified), (1, 0, 0));
+            let record: serde_json::Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(record["stage"], "chain_check");
+            assert_eq!(record["status"], status);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn signal_child() {
+        let Ok(endpoint) = std::env::var("FIBRE_LOAD_SIGNAL_TEST_ENDPOINT") else {
+            return;
+        };
+        let mut cfg = config(&[
+            "--mode",
+            "e2e",
+            "--rpc",
+            "http://127.0.0.1:1",
+            "--concurrency",
+            "1",
+            "--duration",
+            "0",
+        ]);
+        cfg.endpoint = endpoint;
+        let (stats, fatal) = execute(&cfg, "token".into()).await.unwrap();
+        assert_eq!(fatal, Some("interrupted"));
+        assert_eq!((stats.attempted, stats.errors, stats.unknown), (1, 1, 1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn regression_second_signal_interrupts_drain() {
+        use std::process::{Child, Command, Stdio};
+        struct ChildGuard(Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        for signal in ["INT", "TERM"] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let mut child = ChildGuard(
+                Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "tests::signal_child", "--nocapture"])
+                    .env(
+                        "FIBRE_LOAD_SIGNAL_TEST_ENDPOINT",
+                        format!("http://{}", listener.local_addr().unwrap()),
+                    )
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap(),
+            );
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            // Hold the connection open so the PUT cannot finish before the signals.
+            let _stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error)
+                        if error.kind() == io::ErrorKind::WouldBlock
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(10))
+                    }
+                    Err(error) => panic!("child did not start a PUT: {error}"),
+                }
+            };
+            for _ in 0..2 {
+                assert!(Command::new("kill")
+                    .args(["-s", signal, &child.0.id().to_string()])
+                    .status()
+                    .unwrap()
+                    .success());
+                thread::sleep(Duration::from_millis(100));
+            }
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            let status = loop {
+                if let Some(status) = child.0.try_wait().unwrap() {
+                    break status;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "second SIG{signal} did not interrupt drain"
+                );
+                thread::sleep(Duration::from_millis(10));
+            };
+            let mut stdout = String::new();
+            let mut stderr = String::new();
+            child
+                .0
+                .stdout
+                .take()
+                .unwrap()
+                .read_to_string(&mut stdout)
+                .unwrap();
+            child
+                .0
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_string(&mut stderr)
+                .unwrap();
+            assert!(status.success(), "{stdout}\n{stderr}");
+            assert!(stdout.contains("\"reason\":\"interrupted\""), "{stdout}");
+        }
+    }
+
     #[tokio::test]
     async fn canonical_endpoint_is_safe_for_the_client() {
         let cfg = config(&["--endpoint", "https://gateway.example:8443 "]);
@@ -684,7 +825,7 @@ mod tests {
         let cfg = config(&[]);
         let client = Arc::new(Client::new("http://127.0.0.1:1", "token"));
         let mut out = Vec::new();
-        let (stats, fatal) = run(&cfg, client, std::future::ready(()), &mut out)
+        let (stats, fatal) = run(&cfg, client, || std::future::ready(()), &mut out)
             .await
             .unwrap();
         assert_eq!(stats.attempted, 0);
@@ -702,7 +843,7 @@ mod tests {
         cfg.duration = Duration::from_millis(80);
         let (client, server) = server(2, "502 Bad Gateway", Duration::from_millis(150));
         let mut out = Vec::new();
-        let (stats, fatal) = run(&cfg, client, std::future::pending(), &mut out)
+        let (stats, fatal) = run(&cfg, client, std::future::pending, &mut out)
             .await
             .unwrap();
         let bodies = server.join().unwrap();
@@ -730,7 +871,7 @@ mod tests {
             let mut cfg = config(&["--rate", "10"]);
             cfg.duration = Duration::from_millis(250);
             let (client, server) = server(1, status, Duration::ZERO);
-            let (stats, fatal) = run(&cfg, client, std::future::pending(), &mut Vec::new())
+            let (stats, fatal) = run(&cfg, client, std::future::pending, &mut Vec::new())
                 .await
                 .unwrap();
             server.join().unwrap();

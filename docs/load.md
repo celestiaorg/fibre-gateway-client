@@ -41,9 +41,10 @@ outcomes are included in errors. Verified bytes count each successful payload on
 throughput includes drain time, and latency covers successful complete cycles.
 
 - Busy workers and transient failures delay or skip new cycles. Failed uploads are never replayed.
-- Permanent HTTP rejections or failed verification stop the run. Errors identify the failing stage.
+- Permanent HTTP rejections or failed verification stop the run. RPC 408/429 remain transient. Errors identify the failing stage.
 - Exit codes: `0` for normal completion (individual requests can still fail), `1` for a fatal error or drain timeout, `2` for invalid configuration.
 - Duration expiry or SIGINT/SIGTERM stops new cycles and allows 170 seconds to drain (`330` in E2E mode).
+  A signal during drain aborts unfinished cycles and exits `1`.
   Unfinished cycles count as unknown outcomes; their writes may already have succeeded.
 
 For systemd, use `Restart=no` and `TimeoutStopSec=180s` (`340s` for E2E).
