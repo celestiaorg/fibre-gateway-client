@@ -35,10 +35,7 @@ Run separate instances to set independent write-only and E2E rates.
 
 ## Results and failures
 
-Stdout is JSONL: start, cycle results, progress every 10 seconds, and a final summary.
-Counters include attempts, verified cycles/bytes, errors and skipped cycles. Unknown
-outcomes are included in errors. Verified bytes count each successful payload once;
-throughput includes drain time, and latency covers successful complete cycles.
+Stderr reports startup, failures and a final count summary. There is no JSONL output.
 
 - Busy workers and transient failures delay or skip new cycles. Failed uploads are never replayed.
 - Permanent HTTP rejections or failed verification stop the run. RPC 408/429 remain transient. Errors identify the failing stage.
@@ -64,4 +61,3 @@ Use `http/protobuf` (default) or `http/json`. `OTEL_METRICS_EXPORTER=none` disab
 Attributes are `operation=put|e2e` and `outcome=success|error|unknown`.
 Unknown outcomes count once. Skipped cycles do not count as operations.
 Export failures do not stop traffic; shutdown flushes pending metrics.
-JSONL output stays enabled.

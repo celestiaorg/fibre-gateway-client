@@ -142,14 +142,7 @@ mod tests {
                     retry_after: None,
                 }))),
             ] {
-                stats
-                    .record(
-                        Ok((1, Duration::from_secs(2), result)),
-                        mode,
-                        1024,
-                        &mut Vec::new(),
-                    )
-                    .unwrap();
+                stats.record(Ok((Duration::from_secs(2), result)), mode, 1024);
             }
         }
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -162,14 +155,7 @@ mod tests {
                 task.id(),
                 tokio::time::Instant::now() - Duration::from_secs(3),
             );
-            stats
-                .complete(
-                    tasks.join_next_with_id().await.unwrap(),
-                    Mode::Put,
-                    1024,
-                    &mut Vec::new(),
-                )
-                .unwrap();
+            stats.complete(tasks.join_next_with_id().await.unwrap(), Mode::Put, 1024);
             let task = tasks.spawn(std::future::pending());
             stats.in_flight.insert(
                 task.id(),
@@ -179,8 +165,6 @@ mod tests {
             tasks.abort_all();
         });
         assert_eq!((stats.verified, stats.errors, stats.unknown), (2, 6, 4));
-        let json = serde_json::to_value(&stats).unwrap();
-        assert!(json.get("metrics").is_none() && json.get("in_flight").is_none());
         // The parent releases us only after a periodic export fails.
         std::io::stdin().read_exact(&mut [0]).unwrap();
         stats

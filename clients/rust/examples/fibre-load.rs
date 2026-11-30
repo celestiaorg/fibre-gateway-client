@@ -5,14 +5,12 @@ mod common;
 mod metrics;
 
 use std::collections::BTreeMap;
-use std::io::{self, Write};
+use std::io;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use fibre_gateway_client::{Client, HttpError, Options, Protocol, Receipt};
-use serde::Serialize;
-use serde_json::json;
 use tokio::task::{Id, JoinError, JoinSet};
 use tokio::time::{sleep_until, Instant};
 
@@ -24,8 +22,7 @@ const USAGE: &str = "fibre-load --endpoint https://HOST:8443 --token-file PATH
 Defaults: --mode put --rate 1 --bytes 1048571 --concurrency 4 --duration 1800
 E2E mode requires --rpc. Use --duration 0 for continuous load.";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     Put,
     E2e,
@@ -136,31 +133,18 @@ impl Config {
     }
 }
 
-#[derive(Default, Serialize)]
+#[derive(Default)]
 struct Stats {
-    #[serde(skip)]
     metrics: metrics::Metrics,
-    #[serde(skip)]
     in_flight: BTreeMap<Id, Instant>,
     attempted: u64,
-    attempted_bytes: u64,
     verified: u64,
-    verified_bytes: u64,
     errors: u64,
     unknown: u64,
     skipped: u64,
-    http_statuses: BTreeMap<u16, u64>,
-    verified_latency_ms_sum: f64,
-    verified_latency_ms_max: f64,
 }
 
-type Completion = (u64, Duration, Result<Receipt, common::Error>);
-
-fn emit(out: &mut impl Write, value: serde_json::Value) -> io::Result<()> {
-    serde_json::to_writer(&mut *out, &value)?;
-    writeln!(out)?;
-    out.flush()
-}
+type Completion = (Duration, Result<Receipt, common::Error>);
 
 impl Stats {
     fn complete(
@@ -168,8 +152,7 @@ impl Stats {
         result: Result<(Id, Completion), JoinError>,
         mode: Mode,
         bytes: usize,
-        out: &mut impl Write,
-    ) -> io::Result<(Option<&'static str>, Option<Duration>)> {
+    ) -> (Option<&'static str>, Option<Duration>) {
         let id = match &result {
             Ok((id, _)) => *id,
             Err(error) => error.id(),
@@ -178,7 +161,7 @@ impl Stats {
         if result.is_err() {
             self.metrics.record(mode, "unknown", started.elapsed(), 0);
         }
-        self.record(result.map(|(_, completion)| completion), mode, bytes, out)
+        self.record(result.map(|(_, completion)| completion), mode, bytes)
     }
 
     fn abandon(&mut self, mode: Mode) {
@@ -189,42 +172,20 @@ impl Stats {
         }
     }
 
-    fn report(
-        &self,
-        out: &mut impl Write,
-        kind: &str,
-        start: Instant,
-        admission: f64,
-        reason: &str,
-    ) -> io::Result<()> {
-        let elapsed = start.elapsed().as_secs_f64();
-        emit(
-            out,
-            json!({
-                "type": kind, "elapsed_seconds": elapsed, "admission_seconds": admission,
-                "reason": reason, "stats": self,
-                "verified_bytes_per_second": self.verified_bytes as f64 / elapsed.max(f64::EPSILON),
-                "verified_latency_ms_mean": self.verified_latency_ms_sum / self.verified.max(1) as f64,
-            }),
-        )
-    }
-
     fn record(
         &mut self,
         result: Result<Completion, JoinError>,
         mode: Mode,
         bytes: usize,
-        out: &mut impl Write,
-    ) -> io::Result<(Option<&'static str>, Option<Duration>)> {
-        let (seq, elapsed, result) = match result {
+    ) -> (Option<&'static str>, Option<Duration>) {
+        let (elapsed, result) = match result {
             Ok(result) => result,
             Err(_) => {
                 self.errors += 1;
                 self.unknown += 1;
-                return Ok((Some("worker_failed"), None));
+                return (Some("worker_failed"), None);
             }
         };
-        let latency = elapsed.as_secs_f64() * 1000.0;
         let previous_unknown = self.unknown;
         let mut fatal = None;
         let mut retry_after = None;
@@ -235,22 +196,14 @@ impl Stats {
             _ => "put",
         };
         let outcome = match result {
-            Ok(receipt) => {
+            Ok(_) => {
                 self.verified += 1;
-                self.verified_bytes += bytes as u64;
-                self.verified_latency_ms_sum += latency;
-                self.verified_latency_ms_max = self.verified_latency_ms_max.max(latency);
                 self.metrics.record(mode, "success", elapsed, bytes);
-                emit(
-                    out,
-                    json!({"type": mode, "seq": seq, "outcome": "verified", "bytes": bytes, "latency_ms": latency, "receipt": receipt}),
-                )?;
-                return Ok((None, None));
+                return (None, None);
             }
             Err(common::Error::Put(error) | common::Error::Get(error)) => match error {
                 HttpError::Status(error) => {
                     status = Some(error.status);
-                    *self.http_statuses.entry(error.status).or_default() += 1;
                     match error.status {
                         429 | 503 => {
                             retry_after = Some(error.retry_after.unwrap_or(Duration::ZERO));
@@ -304,9 +257,6 @@ impl Stats {
             },
             Err(common::Error::ChainRequest(error)) => {
                 status = error.status().map(|status| status.as_u16());
-                if let Some(status) = status {
-                    *self.http_statuses.entry(status).or_default() += 1;
-                }
                 if status.is_some_and(|status| {
                     (400..500).contains(&status) && !matches!(status, 408 | 429)
                 }) {
@@ -338,11 +288,8 @@ impl Stats {
             0,
         );
         // Error bodies and transport messages can contain credentials or user data.
-        emit(
-            out,
-            json!({"type": mode, "seq": seq, "outcome": outcome, "stage": stage, "status": status, "bytes": bytes, "latency_ms": latency}),
-        )?;
-        Ok((fatal, retry_after))
+        eprintln!("load cycle failed: stage={stage} outcome={outcome} status={status:?}");
+        (fatal, retry_after)
     }
 }
 
@@ -371,8 +318,7 @@ async fn run(
     cfg: &Config,
     client: Arc<Client>,
     mut stop: impl AsyncFnMut(),
-    out: &mut impl Write,
-) -> io::Result<(Stats, Option<&'static str>)> {
+) -> (Stats, Option<&'static str>) {
     let rpc_client = reqwest::Client::new();
     let run_id = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -381,24 +327,23 @@ async fn run(
     let start = Instant::now();
     let period = Duration::from_secs_f64(1.0 / cfg.rate);
     let mut next = start;
-    let mut report_at = start + Duration::from_secs(10);
     let end = start + cfg.duration;
     let mut cooling_until = start;
     let mut backoff = 1u64;
     let mut workers = JoinSet::new();
     let mut stats = Stats::default();
     let mut fatal = None;
-    emit(
-        out,
-        json!({"type": "start", "mode": cfg.mode, "rpc": cfg.rpc, "run_id": run_id.to_string(), "endpoint": cfg.endpoint, "rate": cfg.rate, "bytes": cfg.bytes, "concurrency": cfg.concurrency, "duration_seconds": cfg.duration.as_secs()}),
-    )?;
+    eprintln!(
+        "load started: mode={:?} rate={} bytes={} concurrency={}",
+        cfg.mode, cfg.rate, cfg.bytes, cfg.concurrency
+    );
     let reason = loop {
         tokio::select! {
             biased;
             _ = stop() => break "signal",
             _ = sleep_until(end), if !cfg.duration.is_zero() => break "duration",
             Some(result) = workers.join_next_with_id(), if !workers.is_empty() => {
-                let (failure, wait) = stats.complete(result, cfg.mode, cfg.bytes, out)?;
+                let (failure, wait) = stats.complete(result, cfg.mode, cfg.bytes);
                 if failure.is_some() {
                     fatal = failure;
                     break "fatal";
@@ -413,10 +358,6 @@ async fn run(
                     backoff = 1;
                 }
             }
-            _ = sleep_until(report_at) => {
-                stats.report(out, "progress", start, start.elapsed().as_secs_f64(), "running")?;
-                report_at = Instant::now() + Duration::from_secs(10);
-            }
             _ = sleep_until(next) => {
                 let now = Instant::now();
                 stats.skipped += advance(&mut next, period, now);
@@ -425,7 +366,6 @@ async fn run(
                     continue;
                 }
                 stats.attempted += 1;
-                stats.attempted_bytes += cfg.bytes as u64;
                 let seq = stats.attempted;
                 let data = payload(cfg.bytes, run_id, seq);
                 let client = Arc::clone(&client);
@@ -437,19 +377,18 @@ async fn run(
                         Some(endpoint) => common::put_verify_get(&client, &rpc_client, &endpoint, data).await,
                         None => client.put(data).await.map_err(common::Error::Put),
                     };
-                    (seq, start.elapsed(), result)
+                    (start.elapsed(), result)
                 });
                 stats.in_flight.insert(task.id(), start);
             }
         }
     };
-    let admission = start.elapsed().as_secs_f64();
     let drain_end = Instant::now() + cfg.mode.drain();
     while !workers.is_empty() {
         let abort_reason = tokio::select! {
             biased;
             result = workers.join_next_with_id() => {
-                let (failure, _) = stats.complete(result.unwrap(), cfg.mode, cfg.bytes, out)?;
+                let (failure, _) = stats.complete(result.unwrap(), cfg.mode, cfg.bytes);
                 fatal = fatal.or(failure);
                 continue;
             }
@@ -461,8 +400,16 @@ async fn run(
         fatal = fatal.or(Some(abort_reason));
         break;
     }
-    stats.report(out, "summary", start, admission, fatal.unwrap_or(reason))?;
-    Ok((stats, fatal))
+    eprintln!(
+        "load stopped: {} attempted={} verified={} errors={} unknown={} skipped={}",
+        fatal.unwrap_or(reason),
+        stats.attempted,
+        stats.verified,
+        stats.errors,
+        stats.unknown,
+        stats.skipped
+    );
+    (stats, fatal)
 }
 
 async fn execute(cfg: &Config, token: String) -> io::Result<(Stats, Option<&'static str>)> {
@@ -487,7 +434,7 @@ async fn execute(cfg: &Config, token: String) -> io::Result<(Stats, Option<&'sta
             ..Options::default()
         },
     ));
-    run(cfg, client, stop, &mut io::stdout()).await
+    Ok(run(cfg, client, stop).await)
 }
 
 fn main() {
@@ -538,12 +485,11 @@ fn main() {
     }
     match result {
         Ok((_, None)) => {}
-        Ok((_, Some(reason))) => {
-            eprintln!("load stopped: {reason}");
+        Ok((_, Some(_))) => {
             std::process::exit(1);
         }
         Err(_) => {
-            eprintln!("load stopped: signal setup or output failed");
+            eprintln!("load stopped: signal setup failed");
             std::process::exit(1);
         }
     }
@@ -552,7 +498,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{BufRead, BufReader, Read};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::thread;
 
@@ -639,24 +585,11 @@ mod tests {
             })),
             common::Error::ReadMismatch,
         ] {
-            let mut out = Vec::new();
-            stats
-                .record(
-                    Ok((1, Duration::ZERO, Err(error))),
-                    Mode::E2e,
-                    1024,
-                    &mut out,
-                )
-                .unwrap();
-            let record: serde_json::Value = serde_json::from_slice(&out).unwrap();
-            assert_eq!(record["type"], "e2e");
-            assert_eq!(record["stage"], "get");
-            assert!(!String::from_utf8(out).unwrap().contains("secret"));
+            stats.record(Ok((Duration::ZERO, Err(error))), Mode::E2e, 1024);
         }
         assert_eq!(stats.errors, 2);
         assert_eq!(stats.unknown, 0);
         assert_eq!(stats.verified, 0);
-        assert_eq!(stats.verified_bytes, 0);
     }
 
     #[test]
@@ -667,15 +600,11 @@ mod tests {
                 .error_for_status()
                 .unwrap_err();
             let mut stats = Stats::default();
-            let mut out = Vec::new();
-            let (fatal, retry_after) = stats
-                .record(
-                    Ok((1, Duration::ZERO, Err(common::Error::ChainRequest(error)))),
-                    Mode::E2e,
-                    1024,
-                    &mut out,
-                )
-                .unwrap();
+            let (fatal, retry_after) = stats.record(
+                Ok((Duration::ZERO, Err(common::Error::ChainRequest(error)))),
+                Mode::E2e,
+                1024,
+            );
             let permanent = status < 500 && !matches!(status, 408 | 429);
             assert_eq!(
                 fatal,
@@ -684,9 +613,6 @@ mod tests {
             );
             assert_eq!(retry_after.is_some(), !permanent, "status {status}");
             assert_eq!((stats.errors, stats.unknown, stats.verified), (1, 0, 0));
-            let record: serde_json::Value = serde_json::from_slice(&out).unwrap();
-            assert_eq!(record["stage"], "chain_check");
-            assert_eq!(record["status"], status);
         }
     }
 
@@ -788,7 +714,8 @@ mod tests {
                 .read_to_string(&mut stderr)
                 .unwrap();
             assert!(status.success(), "{stdout}\n{stderr}");
-            assert!(stdout.contains("\"reason\":\"interrupted\""), "{stdout}");
+            assert!(!stdout.contains("\"type\":"), "{stdout}");
+            assert!(stderr.contains("load stopped: interrupted"), "{stderr}");
         }
     }
 
@@ -880,17 +807,9 @@ mod tests {
     async fn stops_admission_on_signal() {
         let cfg = config(&[]);
         let client = Arc::new(Client::new("http://127.0.0.1:1", "token"));
-        let mut out = Vec::new();
-        let (stats, fatal) = run(&cfg, client, || std::future::ready(()), &mut out)
-            .await
-            .unwrap();
+        let (stats, fatal) = run(&cfg, client, || std::future::ready(())).await;
         assert_eq!(stats.attempted, 0);
         assert!(fatal.is_none());
-        let output = String::from_utf8(out).unwrap();
-        let start: serde_json::Value =
-            serde_json::from_str(output.lines().next().unwrap()).unwrap();
-        assert_eq!(start["endpoint"], cfg.endpoint);
-        assert!(start.get("chain_id").is_none());
     }
 
     #[tokio::test]
@@ -898,10 +817,7 @@ mod tests {
         let mut cfg = config(&["--rate", "100", "--concurrency", "2"]);
         cfg.duration = Duration::from_millis(80);
         let (client, server) = server(2, "502 Bad Gateway", Duration::from_millis(150));
-        let mut out = Vec::new();
-        let (stats, fatal) = run(&cfg, client, std::future::pending, &mut out)
-            .await
-            .unwrap();
+        let (stats, fatal) = run(&cfg, client, std::future::pending).await;
         let bodies = server.join().unwrap();
         assert_eq!(stats.attempted, 2);
         assert_eq!(stats.unknown, 2);
@@ -910,11 +826,6 @@ mod tests {
         assert!(stats.skipped > 0);
         assert_ne!(bodies[0], bodies[1]);
         assert!(fatal.is_none());
-        let output = String::from_utf8(out).unwrap();
-        let final_line: serde_json::Value =
-            serde_json::from_str(output.lines().last().unwrap()).unwrap();
-        assert_eq!(final_line["type"], "summary");
-        assert_eq!(final_line["stats"]["unknown"], 2);
     }
 
     #[tokio::test]
@@ -927,9 +838,7 @@ mod tests {
             let mut cfg = config(&["--rate", "10"]);
             cfg.duration = Duration::from_millis(250);
             let (client, server) = server(1, status, Duration::ZERO);
-            let (stats, fatal) = run(&cfg, client, std::future::pending, &mut Vec::new())
-                .await
-                .unwrap();
+            let (stats, fatal) = run(&cfg, client, std::future::pending).await;
             server.join().unwrap();
             assert_eq!(stats.attempted, 1);
             assert_eq!(stats.errors, 1);
@@ -941,40 +850,25 @@ mod tests {
     #[test]
     fn verified_receipts_from_any_chain_count_as_success() {
         let mut stats = Stats::default();
-        for (seq, chain_id) in [(1, "test-chain-a"), (2, "test-chain-b")] {
+        for chain_id in ["test-chain-a", "test-chain-b"] {
             let receipt = Receipt {
                 chain_id: chain_id.into(),
                 tx_hash: "ab".repeat(32),
                 blob_id: "00".repeat(33),
                 promise_height: 1,
             };
-            let mut out = Vec::new();
-            let (fatal, _) = stats
-                .record(
-                    Ok((seq, Duration::from_millis(50), Ok(receipt))),
-                    Mode::Put,
-                    1024,
-                    &mut out,
-                )
-                .unwrap();
+            let (fatal, _) = stats.record(
+                Ok((Duration::from_millis(50), Ok(receipt))),
+                Mode::Put,
+                1024,
+            );
             assert!(fatal.is_none());
-            let record: serde_json::Value = serde_json::from_slice(&out).unwrap();
-            assert_eq!(record["receipt"]["chain_id"], chain_id);
         }
-        assert_eq!(stats.verified_bytes, 2048);
-        assert_eq!(stats.verified_latency_ms_sum, 100.0);
         assert_eq!(stats.errors, 0);
         let result = Err(common::Error::Put(HttpError::Verify(
             fibre_gateway_client::VerifyError::Mismatch,
         )));
-        let (fatal, _) = stats
-            .record(
-                Ok((3, Duration::ZERO, result)),
-                Mode::Put,
-                1024,
-                &mut Vec::new(),
-            )
-            .unwrap();
+        let (fatal, _) = stats.record(Ok((Duration::ZERO, result)), Mode::Put, 1024);
         assert_eq!(fatal, Some("invalid_proof"));
         assert_eq!(stats.verified, 2);
         assert_eq!(stats.errors, 1);
