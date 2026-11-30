@@ -1,8 +1,9 @@
 # Fibre gateway background load
 
 `fibre-load` sends distinct blobs through the Rust gateway client. The client
-checks each commitment before the command counts a successful write. The selected
-gateway determines the network; the command accepts receipts from any chain.
+checks each commitment before the command counts a successful write. Configure
+the gateway and, in E2E mode, the RPC for the intended network. The command does
+not validate the receipt's chain ID.
 The default `put` mode generates write load. The `e2e` mode also checks the chain
 transaction and reads the blob back, using the same helper as `put_verify_get`.
 
