@@ -1,4 +1,6 @@
-//! Rate-limited writes through the gateway client. See docs/load.md.
+//! Rate-limited writes and E2E checks through the gateway client. See docs/load.md.
+
+mod common;
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -16,11 +18,31 @@ use tokio::time::{sleep_until, Instant};
 const DRAIN: Duration = Duration::from_secs(170);
 const YEAR: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 const USAGE: &str = "fibre-load --endpoint https://HOST:8443 --token-file PATH
-  [--rate BLOBS_PER_SECOND] [--bytes BYTES] [--concurrency COUNT] [--duration SECONDS]
-Defaults: --rate 1 --bytes 1048571 --concurrency 4 --duration 1800
-Use --duration 0 for continuous load.";
+  [--mode put|e2e] [--rpc http[s]://HOST:PORT]
+  [--rate CYCLES_PER_SECOND] [--bytes BYTES] [--concurrency COUNT] [--duration SECONDS]
+Defaults: --mode put --rate 1 --bytes 1048571 --concurrency 4 --duration 1800
+E2E mode requires --rpc. Use --duration 0 for continuous load.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Mode {
+    Put,
+    E2e,
+}
+
+impl Mode {
+    fn drain(self) -> Duration {
+        match self {
+            Self::Put => DRAIN,
+            // Include the 30 s chain check and 130 s read after the put.
+            Self::E2e => DRAIN + Duration::from_secs(160),
+        }
+    }
+}
 
 struct Config {
+    mode: Mode,
+    rpc: Option<String>,
     endpoint: String,
     token_file: String,
     rate: f64,
@@ -32,6 +54,8 @@ struct Config {
 impl Config {
     fn parse(args: impl Iterator<Item = String>) -> Result<Self, &'static str> {
         let mut cfg = Self {
+            mode: Mode::Put,
+            rpc: None,
             endpoint: String::new(),
             token_file: String::new(),
             rate: 1.0,
@@ -43,6 +67,14 @@ impl Config {
         while let Some(flag) = args.next() {
             let value = args.next().ok_or("each flag needs a value")?;
             match flag.as_str() {
+                "--mode" => {
+                    cfg.mode = match value.as_str() {
+                        "put" => Mode::Put,
+                        "e2e" => Mode::E2e,
+                        _ => return Err("mode must be put or e2e"),
+                    }
+                }
+                "--rpc" => cfg.rpc = Some(value),
                 "--endpoint" => cfg.endpoint = value,
                 "--token-file" => cfg.token_file = value,
                 "--rate" => cfg.rate = value.parse().map_err(|_| "invalid rate")?,
@@ -69,6 +101,24 @@ impl Config {
             return Err("endpoint must be an HTTPS origin without credentials, query or fragment");
         }
         cfg.endpoint = url.as_str().trim_end_matches('/').to_owned();
+        match (cfg.mode, &cfg.rpc) {
+            (Mode::E2e, None) => return Err("--rpc is required in e2e mode"),
+            (Mode::Put, Some(_)) => return Err("--rpc requires --mode e2e"),
+            _ => {}
+        }
+        if let Some(rpc) = &mut cfg.rpc {
+            let url = reqwest::Url::parse(rpc).map_err(|_| "invalid RPC endpoint")?;
+            if !matches!(url.scheme(), "http" | "https")
+                || url.host_str().is_none()
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.query().is_some()
+                || url.fragment().is_some()
+            {
+                return Err("RPC endpoint must be HTTP(S) without credentials, query or fragment");
+            }
+            *rpc = url.as_str().trim_end_matches('/').to_owned();
+        }
         if cfg.token_file.is_empty() {
             return Err("--token-file is required");
         }
@@ -99,7 +149,7 @@ struct Stats {
     verified_latency_ms_max: f64,
 }
 
-type Completion = (u64, Duration, Result<Receipt, HttpError>);
+type Completion = (u64, Duration, Result<Receipt, common::Error>);
 
 fn emit(out: &mut impl Write, value: serde_json::Value) -> io::Result<()> {
     serde_json::to_writer(&mut *out, &value)?;
@@ -131,6 +181,7 @@ impl Stats {
     fn record(
         &mut self,
         result: Result<Completion, JoinError>,
+        mode: Mode,
         bytes: usize,
         out: &mut impl Write,
     ) -> io::Result<(Option<&'static str>, Option<Duration>)> {
@@ -146,6 +197,11 @@ impl Stats {
         let mut fatal = None;
         let mut retry_after = None;
         let mut status = None;
+        let stage = match &result {
+            Err(common::Error::ChainRequest(_) | common::Error::ChainCheck(_)) => "chain_check",
+            Err(common::Error::Get(_) | common::Error::ReadMismatch) => "get",
+            _ => "put",
+        };
         let outcome = match result {
             Ok(receipt) => {
                 self.verified += 1;
@@ -154,57 +210,87 @@ impl Stats {
                 self.verified_latency_ms_max = self.verified_latency_ms_max.max(latency);
                 emit(
                     out,
-                    json!({"type": "put", "seq": seq, "outcome": "verified", "bytes": bytes, "latency_ms": latency, "receipt": receipt}),
+                    json!({"type": mode, "seq": seq, "outcome": "verified", "bytes": bytes, "latency_ms": latency, "receipt": receipt}),
                 )?;
                 return Ok((None, None));
             }
-            Err(HttpError::Status(error)) => {
-                status = Some(error.status);
-                *self.http_statuses.entry(error.status).or_default() += 1;
-                match error.status {
-                    429 | 503 => {
-                        retry_after = Some(error.retry_after.unwrap_or(Duration::ZERO));
-                        "rejected"
+            Err(common::Error::Put(error) | common::Error::Get(error)) => match error {
+                HttpError::Status(error) => {
+                    status = Some(error.status);
+                    *self.http_statuses.entry(error.status).or_default() += 1;
+                    match error.status {
+                        429 | 503 => {
+                            retry_after = Some(error.retry_after.unwrap_or(Duration::ZERO));
+                            "rejected"
+                        }
+                        500..=599 => {
+                            self.unknown += u64::from(stage == "put");
+                            retry_after = Some(Duration::ZERO);
+                            if stage == "put" {
+                                "unknown"
+                            } else {
+                                "failed"
+                            }
+                        }
+                        _ => {
+                            fatal = Some("http_rejected");
+                            "rejected"
+                        }
                     }
-                    500..=599 => {
-                        self.unknown += 1;
-                        retry_after = Some(Duration::ZERO);
+                }
+                HttpError::Verify(_) => {
+                    fatal = Some("invalid_proof");
+                    "invalid_proof"
+                }
+                HttpError::Join(_) => {
+                    self.unknown += u64::from(stage == "put");
+                    fatal = Some("verification_worker_failed");
+                    if stage == "put" {
                         "unknown"
-                    }
-                    _ => {
-                        fatal = Some("http_rejected");
-                        "rejected"
+                    } else {
+                        "failed"
                     }
                 }
-            }
-            Err(HttpError::Verify(_)) => {
-                fatal = Some("invalid_proof");
-                "invalid_proof"
-            }
-            Err(HttpError::Join(_)) => {
-                self.unknown += 1;
-                fatal = Some("verification_worker_failed");
-                "unknown"
-            }
-            Err(HttpError::Resolve(_)) => {
-                retry_after = Some(Duration::ZERO);
-                "connect_failed"
-            }
-            Err(HttpError::Request(error)) => {
-                retry_after = Some(Duration::ZERO);
-                if error.is_connect() {
+                HttpError::Resolve(_) => {
+                    retry_after = Some(Duration::ZERO);
                     "connect_failed"
-                } else {
-                    self.unknown += 1;
-                    "unknown"
                 }
+                HttpError::Request(error) => {
+                    retry_after = Some(Duration::ZERO);
+                    if error.is_connect() {
+                        "connect_failed"
+                    } else {
+                        self.unknown += u64::from(stage == "put");
+                        if stage == "put" {
+                            "unknown"
+                        } else {
+                            "failed"
+                        }
+                    }
+                }
+            },
+            Err(common::Error::ChainRequest(error)) => {
+                status = error.status().map(|status| status.as_u16());
+                if let Some(status) = status {
+                    *self.http_statuses.entry(status).or_default() += 1;
+                }
+                retry_after = Some(Duration::ZERO);
+                "chain_request_failed"
+            }
+            Err(common::Error::ChainCheck(_)) => {
+                fatal = Some("chain_check_failed");
+                "chain_check_failed"
+            }
+            Err(common::Error::ReadMismatch) => {
+                fatal = Some("read_mismatch");
+                "read_mismatch"
             }
         };
         self.errors += 1;
         // Error bodies and transport messages can contain credentials or user data.
         emit(
             out,
-            json!({"type": "put", "seq": seq, "outcome": outcome, "status": status, "bytes": bytes, "latency_ms": latency}),
+            json!({"type": mode, "seq": seq, "outcome": outcome, "stage": stage, "status": status, "bytes": bytes, "latency_ms": latency}),
         )?;
         Ok((fatal, retry_after))
     }
@@ -237,6 +323,7 @@ async fn run(
     stop: impl Future<Output = ()>,
     out: &mut impl Write,
 ) -> io::Result<(Stats, Option<&'static str>)> {
+    let rpc_client = reqwest::Client::new();
     let run_id = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -254,7 +341,7 @@ async fn run(
     tokio::pin!(stop);
     emit(
         out,
-        json!({"type": "start", "run_id": run_id.to_string(), "endpoint": cfg.endpoint, "rate": cfg.rate, "bytes": cfg.bytes, "concurrency": cfg.concurrency, "duration_seconds": cfg.duration.as_secs()}),
+        json!({"type": "start", "mode": cfg.mode, "rpc": cfg.rpc, "run_id": run_id.to_string(), "endpoint": cfg.endpoint, "rate": cfg.rate, "bytes": cfg.bytes, "concurrency": cfg.concurrency, "duration_seconds": cfg.duration.as_secs()}),
     )?;
     let reason = loop {
         tokio::select! {
@@ -262,7 +349,7 @@ async fn run(
             _ = &mut stop => break "signal",
             _ = sleep_until(end), if !cfg.duration.is_zero() => break "duration",
             Some(result) = workers.join_next(), if !workers.is_empty() => {
-                let (failure, wait) = stats.record(result, cfg.bytes, out)?;
+                let (failure, wait) = stats.record(result, cfg.mode, cfg.bytes, out)?;
                 if failure.is_some() {
                     fatal = failure;
                     break "fatal";
@@ -293,21 +380,26 @@ async fn run(
                 let seq = stats.attempted;
                 let data = payload(cfg.bytes, run_id, seq);
                 let client = Arc::clone(&client);
+                let rpc_client = rpc_client.clone();
+                let rpc = cfg.rpc.clone();
                 workers.spawn(async move {
                     let start = Instant::now();
-                    let result = client.put(data).await;
+                    let result = match rpc {
+                        Some(endpoint) => common::put_verify_get(&client, &rpc_client, &endpoint, data).await,
+                        None => client.put(data).await.map_err(common::Error::Put),
+                    };
                     (seq, start.elapsed(), result)
                 });
             }
         }
     };
     let admission = start.elapsed().as_secs_f64();
-    let drain_end = Instant::now() + DRAIN;
+    let drain_end = Instant::now() + cfg.mode.drain();
     while !workers.is_empty() {
         tokio::select! {
             biased;
             result = workers.join_next() => {
-                let (failure, _) = stats.record(result.unwrap(), cfg.bytes, out)?;
+                let (failure, _) = stats.record(result.unwrap(), cfg.mode, cfg.bytes, out)?;
                 fatal = fatal.or(failure);
             }
             _ = sleep_until(drain_end) => {
@@ -414,6 +506,9 @@ mod tests {
     #[test]
     fn rejects_invalid_configuration() {
         for pair in [
+            ["--mode", "other"],
+            ["--mode", "e2e"],
+            ["--rpc", "http://rpc.example"],
             ["--rate", "NaN"],
             ["--rate", "inf"],
             ["--rate", "0"],
@@ -440,6 +535,64 @@ mod tests {
             );
         }
         assert_eq!(config(&["--duration", "0"]).duration, Duration::ZERO);
+    }
+
+    #[test]
+    fn e2e_requires_a_valid_rpc_endpoint() {
+        let cfg = config(&["--mode", "e2e", "--rpc", "http://rpc.example:26657/"]);
+        assert_eq!(cfg.mode, Mode::E2e);
+        assert_eq!(cfg.rpc.as_deref(), Some("http://rpc.example:26657"));
+        assert_eq!(cfg.mode.drain(), Duration::from_secs(330));
+        for endpoint in [
+            "invalid",
+            "ftp://rpc.example",
+            "https://secret@rpc.example",
+            "https://rpc.example/?token=secret",
+        ] {
+            let args = [
+                "--endpoint",
+                "https://gateway.example",
+                "--token-file",
+                "token",
+                "--mode",
+                "e2e",
+                "--rpc",
+                endpoint,
+            ];
+            assert!(Config::parse(args.into_iter().map(String::from)).is_err());
+        }
+    }
+
+    #[test]
+    fn failed_reads_do_not_count_as_verified_or_unknown_puts() {
+        let mut stats = Stats::default();
+        for error in [
+            common::Error::Get(HttpError::Status(fibre_gateway_client::ApiError {
+                status: 500,
+                code: None,
+                message: Some("secret".into()),
+                retry_after: None,
+            })),
+            common::Error::ReadMismatch,
+        ] {
+            let mut out = Vec::new();
+            stats
+                .record(
+                    Ok((1, Duration::ZERO, Err(error))),
+                    Mode::E2e,
+                    1024,
+                    &mut out,
+                )
+                .unwrap();
+            let record: serde_json::Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(record["type"], "e2e");
+            assert_eq!(record["stage"], "get");
+            assert!(!String::from_utf8(out).unwrap().contains("secret"));
+        }
+        assert_eq!(stats.errors, 2);
+        assert_eq!(stats.unknown, 0);
+        assert_eq!(stats.verified, 0);
+        assert_eq!(stats.verified_bytes, 0);
     }
 
     #[tokio::test]
@@ -602,6 +755,7 @@ mod tests {
             let (fatal, _) = stats
                 .record(
                     Ok((seq, Duration::from_millis(50), Ok(receipt))),
+                    Mode::Put,
                     1024,
                     &mut out,
                 )
@@ -613,11 +767,16 @@ mod tests {
         assert_eq!(stats.verified_bytes, 2048);
         assert_eq!(stats.verified_latency_ms_sum, 100.0);
         assert_eq!(stats.errors, 0);
-        let result = Err(HttpError::Verify(
+        let result = Err(common::Error::Put(HttpError::Verify(
             fibre_gateway_client::VerifyError::Mismatch,
-        ));
+        )));
         let (fatal, _) = stats
-            .record(Ok((3, Duration::ZERO, result)), 1024, &mut Vec::new())
+            .record(
+                Ok((3, Duration::ZERO, result)),
+                Mode::Put,
+                1024,
+                &mut Vec::new(),
+            )
             .unwrap();
         assert_eq!(fatal, Some("invalid_proof"));
         assert_eq!(stats.verified, 2);

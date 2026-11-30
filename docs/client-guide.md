@@ -325,7 +325,7 @@ Check, in `result.tx_result`:
 One RPC is one node's view. Query more than one, or use a light client, if that matters.
 Blobstream will be the trust-minimized way to prove inclusion.
 
-This Rust function, from [clients/rust/examples/put_verify_get.rs](../clients/rust/examples/put_verify_get.rs),
+This Rust function, from [clients/rust/examples/common/mod.rs](../clients/rust/examples/common/mod.rs),
 does the check. It needs `base64 = "0.22"` and `serde_json = "1"`.
 
 ```rust
