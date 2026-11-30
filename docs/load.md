@@ -36,14 +36,28 @@ concurrency. The command uses the SDK's HTTP/2 pool to send requests to each DNS
 address in turn, even at low rates. The SDK refreshes that pool from DNS. Large
 uploads can be slower over HTTP/2; this command targets steady background load.
 
+## Write-only load (default)
+
+Without `--mode`, or with `--mode put`, each cycle generates a new blob of
+`--bytes` bytes, uploads it, and verifies the returned commitment against the
+original bytes. It counts success after commitment verification.
+This mode does not query the chain or download the blob. It needs no RPC endpoint.
+
 ## End-to-end load
 
 Add `--mode e2e --rpc http://RPC-HOST:26657` to enable chain checks and read-back.
 The RPC endpoint must serve CometBFT `/tx` queries for the gateway's network.
-Each cycle uploads one generated payload, verifies its commitment, checks the
-transaction's PayForFibre event, then downloads and compares the bytes.
-`--bytes` sets the payload size in both modes. The standalone `put_verify_get`
-example instead takes a file path and uploads that file's contents once.
+Each cycle:
+
+1. Generates a new blob of `--bytes` bytes.
+2. Uploads it and verifies the returned commitment.
+3. Asks the RPC node whether the transaction succeeded with a matching PayForFibre event.
+4. Downloads the blob and checks that its bytes match the original.
+
+It counts success only after all four steps pass. `--rate` controls how many
+cycles it tries to start each second; `--concurrency` limits how many run at once.
+The standalone `put_verify_get` example instead takes a file path and runs this
+flow once with that file's contents.
 
 Run two instances with separate rates for bulk writes and E2E checks. Each
 successful E2E cycle adds one write and one read. Reads of newly written blobs
