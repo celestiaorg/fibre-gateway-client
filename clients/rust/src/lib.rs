@@ -6,6 +6,9 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "e2e")]
+pub mod e2e;
+
 #[cfg(feature = "http")]
 mod http;
 

@@ -25,6 +25,7 @@ let receipt = client.put(data.clone()).await?;
 let back = client.get(&receipt.blob_id).await?;
 ```
 
+- Feature `e2e` adds `e2e::put_verify_get` for upload, chain inclusion and read-back checks. It includes `http`.
 - Feature `http` adds the async `Client` (put, get, capacity). It requires a Tokio runtime and uses rustls with built-in root certificates.
 - The `Client` spreads load across the gateway's instances, so concurrency above one instance's slot limit reaches the whole fleet. By default it uses HTTP/1.1 with a rotating resolver (one connection per in-flight request, each landing on a different instance). For HTTP/2, build it with `Protocol::Http2`, which keeps one connection per instance and sends requests to them in turn:
 

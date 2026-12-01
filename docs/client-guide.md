@@ -325,44 +325,15 @@ Check, in `result.tx_result`:
 One RPC is one node's view. Query more than one, or use a light client, if that matters.
 Blobstream will be the trust-minimized way to prove inclusion.
 
-This Rust function, from [clients/rust/examples/put_verify_get.rs](../clients/rust/examples/put_verify_get.rs),
-does the check. It needs `base64 = "0.22"` and `serde_json = "1"`.
+With the `e2e` feature, the Rust SDK performs the full check:
 
 ```rust
-use base64::{engine::general_purpose::STANDARD, Engine};
+use fibre_gateway_client::e2e::put_verify_get;
 
-type Error = Box<dyn std::error::Error>;
-
-/// Checks that a CometBFT `/tx` response succeeded and holds an
-/// `EventPayForFibre` for `commitment`.
-fn check_pay_for_fibre(tx: &serde_json::Value, commitment: &[u8]) -> Result<(), Error> {
-    let result = &tx["result"]["tx_result"];
-    // CometBFT omits `code` when it is 0.
-    if result["code"].as_u64().unwrap_or(0) != 0 {
-        return Err(format!("tx failed: {tx}").into());
-    }
-    let events = result["events"].as_array().ok_or("no events")?;
-    for event in events {
-        if event["type"] != "celestia.fibre.v1.EventPayForFibre" {
-            continue;
-        }
-        for attr in event["attributes"].as_array().ok_or("no attributes")? {
-            if attr["key"] != "commitment" {
-                continue;
-            }
-            // The value is a JSON string holding base64.
-            let value: String = serde_json::from_str(attr["value"].as_str().ok_or("bad value")?)?;
-            if STANDARD.decode(value)? == commitment {
-                return Ok(());
-            }
-        }
-    }
-    Err("no EventPayForFibre for this commitment".into())
-}
+let receipt = put_verify_get(&client, &rpc_client, rpc_endpoint, data).await?;
 ```
 
-Call it with `&parse_blob_id(&receipt.blob_id)?[1..]` as the commitment.
-The example runs the whole flow: put, commitment check, on-chain check, get and hash check.
+See the [example](../clients/rust/examples/put_verify_get.rs).
 
 ## Client libraries
 
@@ -399,7 +370,7 @@ Examples, run from `clients/rust`:
 ```sh
 TOKEN=<token> cargo run --release --features http --example quickstart -- blob.bin
 GW=https://<gateway-host>:8443 TOKEN=<token> RPC=<corto-1 RPC URL> \
-  cargo run --release --features http --example put_verify_get -- blob.bin
+  cargo run --release --features e2e --example put_verify_get -- blob.bin
 ```
 
 ### Python
